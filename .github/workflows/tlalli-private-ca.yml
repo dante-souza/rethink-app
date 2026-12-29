@@ -41,17 +41,24 @@ jobs:
           packages: platform-tools
       - name: Install Android SDK
         run: |
-          if sdkmanager --channel=3 'platforms;android-37'; then
+          if [ -f "$ANDROID_HOME/platforms/android-37.2/android.jar" ]; then
+            echo "TLALLI_DEBUG_SDK=-PtlalliCompileMinor=2" >> "$GITHUB_ENV"
+          elif [ -f "$ANDROID_HOME/platforms/android-37/android.jar" ] || sdkmanager --channel=3 'platforms;android-37'; then
             echo "TLALLI_DEBUG_SDK=" >> "$GITHUB_ENV"
           else
-            echo "::warning::API 37 unavailable; attempting API 36 diagnostic debug APK only."
-            sdkmanager 'platforms;android-36'
-            echo "TLALLI_DEBUG_SDK=-PtlalliDebugSdk=36" >> "$GITHUB_ENV"
+            sdkmanager --channel=3 'platforms;android-37.2'
+            echo "TLALLI_DEBUG_SDK=-PtlalliCompileMinor=2" >> "$GITHUB_ENV"
           fi
           sdkmanager 'ndk;29.0.14206865'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
       - name: Build and test pinned native dependency
         run: scripts/build-tlalli-firestack.sh
+      - name: Upload patched native AAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: firestack-tlalli-aar
+          path: native/firestack/build/firestack.aar
+          if-no-files-found: error
       - name: Test Android and assemble debug APK
         run: |
           chmod +x gradlew

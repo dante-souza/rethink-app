@@ -129,26 +129,32 @@ val hasTvReleaseSigningConfig =
         .all { value -> !value.isNullOrEmpty() }
 var tvReleaseSigningConfig: SigningConfig? = null
 
-// Diagnostic APK only when the runner has not published the upstream SDK yet.
-// Never alter the normal/release build or minSdk.
-val tlalliDebugSdk = providers.gradleProperty("tlalliDebugSdk").orNull?.toInt()
-if (tlalliDebugSdk != null) {
-    require(tlalliDebugSdk == 36 && project.hasProperty("firestackLocalAar") &&
+// Optional minor API version for the pinned TLALLI diagnostic build.
+val tlalliCompileMinor = providers.gradleProperty("tlalliCompileMinor").orNull?.toInt()
+if (tlalliCompileMinor != null) {
+    require(tlalliCompileMinor == 2 && project.hasProperty("firestackLocalAar") &&
         gradle.startParameter.taskNames.isNotEmpty() &&
         gradle.startParameter.taskNames.all { it.contains("Debug", ignoreCase = true) }) {
-        "tlalliDebugSdk=36 is restricted to patched debug builds"
+        "tlalliCompileMinor=2 is restricted to patched debug builds"
     }
 }
 android {
-    compileSdk = tlalliDebugSdk ?: libs.versions.android.compileSdk.get().toInt()
+    if (tlalliCompileMinor != null) {
+        compileSdk {
+            version = release(libs.versions.android.compileSdk.get().toInt()) {
+                minorApiLevel = requireNotNull(tlalliCompileMinor)
+            }
+        }
+    } else {
+        compileSdk = libs.versions.android.compileSdk.get().toInt()
+    }
     // https://developer.android.com/studio/build/configure-app-module
     namespace = "com.celzero.bravedns"
 
     defaultConfig {
         applicationId = "com.celzero.bravedns"
         minSdk = libs.versions.android.minSdk.get().toInt()
-        targetSdk = tlalliDebugSdk?.let { minOf(it, libs.versions.android.targetSdk.get().toInt()) }
-            ?: libs.versions.android.targetSdk.get().toInt()
+        targetSdk = libs.versions.android.targetSdk.get().toInt()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // Defaults to false; the fdroid flavor overrides it via -PwebsiteDegoogled=true.
         buildConfigField("boolean", "IS_WEBSITE_DEGOOGLD_BUILD", "false")
