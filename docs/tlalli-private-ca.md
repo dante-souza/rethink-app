@@ -52,7 +52,7 @@ scripts/build-tlalli-firestack.sh
 
 The dedicated Actions workflow runs native TLS regression tests, compiles
 the real transport and resolver packages, checks the generated binding, runs
-Android unit tests and uploads APKs on success. It does not publish releases. CI can use the installed API 37.2 via `-PtlalliCompileMinor=2` for the patched debug build. API 36 was rejected by upstream dependencies; neither their versions nor targetSdk/minSdk are downgraded. CI also retains the native AAR independently of the APK build.
+the dedicated TLALLI Android tests, and verifies the debug APK's package, minimum SDK, ABI, signing (including API 31/32) and SHA-256 before uploading it with verification reports. The full Android test suite runs after the artifact upload; any failure remains a CI failure and its report is uploaded separately. The APK is experimental even if these checks pass; Android 12 device testing is still required. It does not publish releases. CI can use the installed API 37.2 via `-PtlalliCompileMinor=2` for the patched debug build. API 36 was rejected by upstream dependencies; neither their versions nor targetSdk/minSdk are downgraded. CI also retains the native AAR independently of the APK build.
 
 ## Android 12 test procedure (on a trusted Wi-Fi)
 

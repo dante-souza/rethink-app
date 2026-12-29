@@ -23,8 +23,9 @@ jobs:
         run: scripts/build-tlalli-firestack.sh --test-only
 
   native-and-apk:
+    needs: native-tests
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -59,13 +60,47 @@ jobs:
           name: firestack-tlalli-aar
           path: native/firestack/build/firestack.aar
           if-no-files-found: error
-      - name: Test Android and assemble debug APK
+      - name: Required TLALLI Android security tests
         run: |
           chmod +x gradlew
-          ./gradlew ${TLALLI_DEBUG_SDK:-} -PwebsiteDegoogled=true -PfirestackLocalAar=native/firestack/build/firestack.aar :app:testFdroidFullDebugUnitTest :app:assembleFdroidFullDebug
-      - name: Upload debug APK
+          ./gradlew ${TLALLI_DEBUG_SDK:-} -PwebsiteDegoogled=true -PfirestackLocalAar=native/firestack/build/firestack.aar :app:testFdroidFullDebugUnitTest --tests com.celzero.bravedns.net.go.TlalliPrivateCaTest
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          results = list(pathlib.Path("app/build/test-results/testFdroidFullDebugUnitTest").glob("TEST-*TlalliPrivateCaTest.xml"))
+          assert len(results) == 1, "TLALLI test results missing"
+          root = ET.parse(results[0]).getroot()
+          assert int(root.attrib["tests"]) >= 2, "Expected TLALLI tests did not run"
+          assert all(int(root.get(key, "0")) == 0 for key in ("failures", "errors", "skipped")), "Required TLALLI tests failed or skipped"
+          print("TLALLI Android security tests:", root.attrib)
+          PY
+      - name: Retain security test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlalli-security-android-tests
+          path: app/build/test-results/testFdroidFullDebugUnitTest/TEST-*TlalliPrivateCaTest.xml
+          if-no-files-found: warn
+      - name: Assemble debug APK
+        run: |
+          ./gradlew ${TLALLI_DEBUG_SDK:-} -PwebsiteDegoogled=true -PfirestackLocalAar=native/firestack/build/firestack.aar :app:assembleFdroidFullDebug
+      - name: Verify APK signature, ABI, SDK and checksums
+        run: scripts/verify-tlalli-apk.sh
+      - name: Upload verified experimental debug APK
         uses: actions/upload-artifact@v4
         with:
           name: rethink-tlalli-debug
-          path: app/build/outputs/apk/**/debug/*.apk
+          path: app/build/tlalli-verified/
           if-no-files-found: error
+      - name: Full Android regression suite (not waived)
+        id: full-regression
+        run: |
+          ./gradlew ${TLALLI_DEBUG_SDK:-} -PwebsiteDegoogled=true -PfirestackLocalAar=native/firestack/build/firestack.aar :app:testFdroidFullDebugUnitTest
+      - name: Upload full regression report
+        if: always() && steps.full-regression.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rethink-full-android-test-report
+          path: |
+            app/build/test-results/testFdroidFullDebugUnitTest/
+            app/build/reports/tests/testFdroidFullDebugUnitTest/
+          if-no-files-found: warn
