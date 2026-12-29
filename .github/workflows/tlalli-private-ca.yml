@@ -1,0 +1,42 @@
+name: TLALLI private CA
+on:
+  push:
+    branches: ['feature/tlalli-private-ca', dev, main]
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-and-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: Install Android SDK
+        run: |
+          sdkmanager 'platforms;android-37' 'ndk;29.0.14206865'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+      - name: Build and test pinned native dependency
+        run: scripts/build-tlalli-firestack.sh
+      - name: Test Android and assemble debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew -PwebsiteDegoogled=true -PfirestackLocalAar=native/firestack/build/firestack.aar :app:testFdroidFullDebugUnitTest :app:assembleFdroidFullDebug
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rethink-tlalli-debug
+          path: app/build/outputs/apk/**/debug/*.apk
+          if-no-files-found: error

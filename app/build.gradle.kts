@@ -556,10 +556,20 @@ dependencies {
     implementation(libs.huAutsoftKrate)
 
     // add ":debug" suffix to the dependency to include debug symbols
-    download(firestackDependency())
-    "websiteImplementation"(firestackDependency())
-    "fdroidImplementation"(firestackDependency())
-    "playImplementation"(firestackDependency())
+    val localAar = project.findProperty("firestackLocalAar")?.toString()
+    if (localAar != null) {
+        val aar = rootProject.file(localAar)
+        require(aar.isFile) { "Patched Firestack AAR missing: $aar" }
+        download(files(aar))
+        "websiteImplementation"(files(aar))
+        "fdroidImplementation"(files(aar))
+        "playImplementation"(files(aar))
+    } else {
+        download(firestackDependency())
+        "websiteImplementation"(firestackDependency())
+        "fdroidImplementation"(firestackDependency())
+        "playImplementation"(firestackDependency())
+    }
 
     // Work manager
     implementation(libs.androidxWorkWorkRuntimeKtx) {
