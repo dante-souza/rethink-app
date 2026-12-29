@@ -506,6 +506,7 @@ class GoVpnAdapter : KoinComponent {
             }
             if (TlalliPrivateCa.isDoh(doh.dohURL)) {
                 TlalliPrivateCa.add(context, tunnel, id, "doh", doh.isSecure)
+                Logger.i(LOG_TAG_VPN, "$TAG TLALLI private DoH registered (TLS verification required)")
                 return
             }
             val (resolvedUrl, ips) = resolveDohUrlAndIps(doh)
@@ -547,6 +548,7 @@ class GoVpnAdapter : KoinComponent {
             }
             if (TlalliPrivateCa.isDot(dot.url)) {
                 TlalliPrivateCa.add(context, tunnel, id, "dot", dot.isSecure)
+                Logger.i(LOG_TAG_VPN, "$TAG TLALLI private DoT registered (TLS verification required)")
                 return
             }
             val (resolvedUrl, ips) = resolveDotUrlAndIps(dot)

@@ -10,6 +10,18 @@ permissions:
   contents: read
 
 jobs:
+  native-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Native regression tests and compile
+        run: scripts/build-tlalli-firestack.sh --test-only
+
   native-and-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -24,6 +36,9 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
       - name: Install Android SDK
         run: |
           sdkmanager 'platforms;android-37' 'ndk;29.0.14206865'
