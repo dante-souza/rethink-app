@@ -41,14 +41,21 @@ jobs:
           packages: platform-tools
       - name: Install Android SDK
         run: |
-          sdkmanager 'platforms;android-37' 'ndk;29.0.14206865'
+          if sdkmanager --channel=3 'platforms;android-37'; then
+            echo "TLALLI_DEBUG_SDK=" >> "$GITHUB_ENV"
+          else
+            echo "::warning::API 37 unavailable; attempting API 36 diagnostic debug APK only."
+            sdkmanager 'platforms;android-36'
+            echo "TLALLI_DEBUG_SDK=-PtlalliDebugSdk=36" >> "$GITHUB_ENV"
+          fi
+          sdkmanager 'ndk;29.0.14206865'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
       - name: Build and test pinned native dependency
         run: scripts/build-tlalli-firestack.sh
       - name: Test Android and assemble debug APK
         run: |
           chmod +x gradlew
-          ./gradlew -PwebsiteDegoogled=true -PfirestackLocalAar=native/firestack/build/firestack.aar :app:testFdroidFullDebugUnitTest :app:assembleFdroidFullDebug
+          ./gradlew ${TLALLI_DEBUG_SDK:-} -PwebsiteDegoogled=true -PfirestackLocalAar=native/firestack/build/firestack.aar :app:testFdroidFullDebugUnitTest :app:assembleFdroidFullDebug
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:

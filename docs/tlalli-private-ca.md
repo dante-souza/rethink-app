@@ -52,7 +52,7 @@ scripts/build-tlalli-firestack.sh
 
 The dedicated Actions workflow runs native TLS regression tests, compiles
 the real transport and resolver packages, checks the generated binding, runs
-Android unit tests and uploads APKs on success. It does not publish releases.
+Android unit tests and uploads APKs on success. It does not publish releases. If Android SDK 37 is unavailable (observed on the runner), CI may attempt a **diagnostic debug-only** build with API 36 using `-PtlalliDebugSdk=36`; regular and release SDK settings are unchanged. Dependencies may still require API 37. An API 36 APK is not evidence that the normal API 37 build works.
 
 ## Android 12 test procedure (on a trusted Wi-Fi)
 

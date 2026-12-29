@@ -15,7 +15,7 @@ cd "$work"
 go version
 go test ./intra/privateca -count=1
 # Compile the actual resolver packages, including the mobile API.
-go test -run '^$' -ldflags=-checklinkname=0 ./intra ./intra/dns53 ./intra/doh ./intra/dnsx
+go test -run 'TestPrivateTransportConfiguration' -ldflags=-checklinkname=0 ./intra ./intra/dns53 ./intra/doh ./intra/dnsx
 if [[ ${1:-} == --test-only ]]; then exit 0; fi
 : "${ANDROID_HOME:?Android SDK required}"
 : "${ANDROID_NDK_HOME:?Android NDK required}"
