@@ -8,6 +8,8 @@ signer=$(find "$ANDROID_HOME/build-tools" -mindepth 2 -maxdepth 2 -type f -name 
 test -x "$signer"
 aapt="$(dirname "$signer")/aapt2"
 test -x "$aapt"
+analyzer=$(command -v apkanalyzer || find "$ANDROID_HOME/cmdline-tools" -type f -name apkanalyzer | sort -V | tail -n 1)
+test -x "$analyzer"
 mapfile -d '' apks < <(find app/build/outputs/apk -type f -name '*.apk' -path '*/debug/*' -print0)
 (("${#apks[@]}" > 0))
 printf 'Source commit: %s\n' "$(git rev-parse HEAD)" > "$out/verification.txt"
@@ -18,27 +20,31 @@ for apk in "${apks[@]}"; do
     test ! -e "$out/$name"
     unzip -tq "$apk"
     "$aapt" dump badging "$apk" > "$out/$name.badging.txt"
+    grep -iE "package:|sdk|debuggable|native-code" "$out/$name.badging.txt" || true
     "$signer" verify --verbose --print-certs "$apk" > "$out/$name.signature.txt"
     "$signer" verify --min-sdk-version 31 --max-sdk-version 32 "$apk"
-    python3 - "$apk" "$out/$name.badging.txt" <<'PY' | tee -a "$out/verification.txt"
+    cat "$out/$name.signature.txt"
+    "$analyzer" manifest print "$apk" > "$out/$name.manifest.xml"
+    package=$("$analyzer" manifest application-id "$apk")
+    minimum=$("$analyzer" manifest min-sdk "$apk")
+    target=$("$analyzer" manifest target-sdk "$apk")
+    debuggable=$("$analyzer" manifest debuggable "$apk")
+    python3 - "$apk" "$package" "$minimum" "$target" "$debuggable" <<'PY' | tee -a "$out/verification.txt"
 import pathlib, re, sys, zipfile
-apk, badging = map(pathlib.Path, sys.argv[1:])
-text = badging.read_text()
-package = re.search(r"^package: name='([^']+)'", text, re.M)
-minimum = re.search(r"^sdkVersion:'(\d+)'", text, re.M)
-target = re.search(r"^targetSdkVersion:'(\d+)'", text, re.M)
-assert package and package[1] == "com.celzero.bravedns", "unexpected package"
-assert minimum and int(minimum[1]) <= 31, "Android 12 incompatible minSdk"
-assert target, "targetSdk missing"
-assert re.search(r"^application-debuggable\b", text, re.M), "not a debug APK"
+apk = pathlib.Path(sys.argv[1])
+package, minimum, target, debuggable = (v.strip() for v in sys.argv[2:])
+print(f"{apk.name}: manifest package={package} minSdk={minimum} targetSdk={target} debuggable={debuggable}", flush=True)
+assert package == "com.celzero.bravedns", f"Unexpected package: {package}"
+assert minimum.isdecimal() and int(minimum) <= 31, f"Android 12 incompatible or unknown minSdk: {minimum}"
+assert target.isdecimal(), f"Unknown targetSdk: {target}"
+assert debuggable.lower() == "true", f"Not a debug APK: debuggable={debuggable}"
 with zipfile.ZipFile(apk) as z:
     abis = sorted({n.split("/")[1] for n in z.namelist() if re.fullmatch(r"lib/[^/]+/[^/]+\.so", n)})
     assert abis, "native libraries missing"
     assert all(f"lib/{abi}/libgojni.so" in z.namelist() for abi in abis), "Firestack JNI library missing for an APK ABI"
-print(f"{apk.name}: package={package[1]} minSdk={minimum[1]} targetSdk={target[1]} ABI={','.join(abis)}")
+print(f"{apk.name}: package={package} minSdk={minimum} targetSdk={target} ABI={','.join(abis)}")
 PY
     if grep -q 'ABI=.*arm64-v8a' "$out/verification.txt"; then arm64=1; fi
-    cat "$out/$name.signature.txt"
     cp "$apk" "$out/$name"
 done
 ((arm64 == 1))

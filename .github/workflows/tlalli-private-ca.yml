@@ -84,7 +84,18 @@ jobs:
         run: |
           ./gradlew ${TLALLI_DEBUG_SDK:-} -PwebsiteDegoogled=true -PfirestackLocalAar=native/firestack/build/firestack.aar :app:assembleFdroidFullDebug
       - name: Verify APK signature, ABI, SDK and checksums
+        id: verify-apk
         run: scripts/verify-tlalli-apk.sh
+      - name: Retain APK verification diagnostics (no APKs)
+        if: always() && steps.verify-apk.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlalli-apk-verification-report
+          path: |
+            app/build/tlalli-verified/*.txt
+            app/build/tlalli-verified/*.xml
+            app/build/tlalli-verified/SHA256SUMS
+          if-no-files-found: warn
       - name: Upload verified experimental debug APK
         uses: actions/upload-artifact@v4
         with:
