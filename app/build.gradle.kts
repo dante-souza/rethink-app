@@ -129,8 +129,34 @@ val hasTvReleaseSigningConfig =
         .all { value -> !value.isNullOrEmpty() }
 var tvReleaseSigningConfig: SigningConfig? = null
 
+// Optional minor API version for the pinned TLALLI diagnostic build.
+val tlalliCompileMinor = providers.gradleProperty("tlalliCompileMinor").orNull?.toInt()
+if (tlalliCompileMinor != null) {
+    val requestedTasks = gradle.startParameter.taskNames
+    // Gradle 9.6 also exposes task-specific --tests arguments in taskNames.
+    // Permit exactly the dedicated debug security request; no extra task or arbitrary filter.
+    val tlalliSecurityRequest = listOf(
+        ":app:testFdroidFullDebugUnitTest",
+        "--tests",
+        "com.celzero.bravedns.net.go.TlalliPrivateCaTest"
+    )
+    val tlalliDebugTasks = setOf(":app:testFdroidFullDebugUnitTest", ":app:assembleFdroidFullDebug")
+    require(tlalliCompileMinor == 2 && project.hasProperty("firestackLocalAar") &&
+        (requestedTasks == tlalliSecurityRequest ||
+            (requestedTasks.isNotEmpty() && requestedTasks.all { it in tlalliDebugTasks }))) {
+        "tlalliCompileMinor=2 is restricted to patched debug builds"
+    }
+}
 android {
-    compileSdk = libs.versions.android.compileSdk.get().toInt()
+    if (tlalliCompileMinor != null) {
+        compileSdk {
+            version = release(libs.versions.android.compileSdk.get().toInt()) {
+                minorApiLevel = requireNotNull(tlalliCompileMinor)
+            }
+        }
+    } else {
+        compileSdk = libs.versions.android.compileSdk.get().toInt()
+    }
     // https://developer.android.com/studio/build/configure-app-module
     namespace = "com.celzero.bravedns"
 
@@ -556,10 +582,20 @@ dependencies {
     implementation(libs.huAutsoftKrate)
 
     // add ":debug" suffix to the dependency to include debug symbols
-    download(firestackDependency())
-    "websiteImplementation"(firestackDependency())
-    "fdroidImplementation"(firestackDependency())
-    "playImplementation"(firestackDependency())
+    val localAar = project.findProperty("firestackLocalAar")?.toString()
+    if (localAar != null) {
+        val aar = rootProject.file(localAar)
+        require(aar.isFile) { "Patched Firestack AAR missing: $aar" }
+        download(files(aar))
+        "websiteImplementation"(files(aar))
+        "fdroidImplementation"(files(aar))
+        "playImplementation"(files(aar))
+    } else {
+        download(firestackDependency())
+        "websiteImplementation"(firestackDependency())
+        "fdroidImplementation"(firestackDependency())
+        "playImplementation"(firestackDependency())
+    }
 
     // Work manager
     implementation(libs.androidxWorkWorkRuntimeKtx) {

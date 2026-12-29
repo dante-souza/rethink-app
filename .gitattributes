@@ -3,3 +3,6 @@
 
 gradlew binary linguist-generated
 gradlew.bat binary linguist-generated
+
+# Unified diffs contain context lines with mandatory leading whitespace.
+native/firestack/*.patch -whitespace

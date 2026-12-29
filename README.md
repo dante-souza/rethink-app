@@ -1,5 +1,7 @@
 ## Rethink DNS + Firewall + VPN for Android
 
+Fork experiment: [TLALLI private CA profile (Android 12)](docs/tlalli-private-ca.md).
+
 A multi-hop [WireGuard](https://github.com/wireguard/wireguard-go) client, an [OpenSnitch](https://github.com/evilsocket/opensnitch)-inspired firewall and network monitor + a [pi-hole](https://github.com/pi-hole/pi-hole)-inspired DNS over HTTPS (DoH), Oblivious DoH, DNS over TLS (DoT), DNSCrypt client with blocklists.
 
 <div align="center">

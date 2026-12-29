@@ -504,6 +504,11 @@ class GoVpnAdapter : KoinComponent {
                 fallbackToRethinkDefault()
                 return
             }
+            if (TlalliPrivateCa.isDoh(doh.dohURL)) {
+                TlalliPrivateCa.add(context, tunnel, id, "doh", doh.isSecure)
+                Logger.i(LOG_TAG_VPN, "$TAG TLALLI private DoH registered (TLS verification required)")
+                return
+            }
             val (resolvedUrl, ips) = resolveDohUrlAndIps(doh)
             url = resolvedUrl
             // add replaces the existing transport with the same id if successful
@@ -539,6 +544,11 @@ class GoVpnAdapter : KoinComponent {
             if (dot == null || dot.url.isEmpty()) {
                 Logger.e(LOG_TAG_VPN, "$TAG connect-tunnel: dot url is empty, cannot add transport")
                 fallbackToRethinkDefault()
+                return
+            }
+            if (TlalliPrivateCa.isDot(dot.url)) {
+                TlalliPrivateCa.add(context, tunnel, id, "dot", dot.isSecure)
+                Logger.i(LOG_TAG_VPN, "$TAG TLALLI private DoT registered (TLS verification required)")
                 return
             }
             val (resolvedUrl, ips) = resolveDotUrlAndIps(dot)

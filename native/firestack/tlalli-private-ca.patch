@@ -1,0 +1,738 @@
+diff --git a/intra/dns.go b/intra/dns.go
+index d6a80db..efc1bc2 100644
+--- a/intra/dns.go
++++ b/intra/dns.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/celzero/firestack/intra/doh"
+ 	"github.com/celzero/firestack/intra/ipn"
+ 	"github.com/celzero/firestack/intra/log"
++	"github.com/celzero/firestack/intra/privateca"
+ 	"github.com/celzero/firestack/intra/protect"
+ 	"github.com/celzero/firestack/intra/settings"
+ 	"github.com/celzero/firestack/intra/xdns"
+@@ -416,3 +417,36 @@ func fetchDNSInfo(r dnsx.Resolver, id string) string {
+ 		return id + " <<?>> " + rerr.Error()
+ 	}
+ }
++
++// AddTlalliTransport creates a private-CA-only transport. The DER certificate
++// is supplied by the Android document picker. No system anchors or bypass.
++func AddTlalliTransport(t Tunnel, id, protocol, der64 string) error {
++	r, err := t.internalResolver()
++	if err != nil {
++		return err
++	}
++	px, err := t.internalProxies()
++	if err != nil {
++		return err
++	}
++	cfg, err := privateca.Config(der64)
++	if err != nil {
++		// Replace stale preferred resolver with an erroring resolver rather than
++		// inadvertently falling back to the previous provider.
++		log.W("dns: rejected TLALLI CA: %v", err)
++		cfg, _ = privateca.Config("")
++	}
++	var tr dnsx.Transport
++	switch protocol {
++	case "doh":
++		tr, err = doh.NewPrivateTransport(t.internalCtx(), id, cfg, px, r)
++	case "dot":
++		tr, err = dns53.NewPrivateTLSTransport(t.internalCtx(), id, cfg, px)
++	default:
++		return addDNSTransport(r, dns53.NewErrorerTransport(id))
++	}
++	if err != nil {
++		return addDNSTransport(r, dns53.NewErrorerTransport(id))
++	}
++	return addDNSTransport(r, tr)
++}
+diff --git a/intra/dns53/dot.go b/intra/dns53/dot.go
+index a5beef6..5c23357 100644
+--- a/intra/dns53/dot.go
++++ b/intra/dns53/dot.go
+@@ -23,6 +23,7 @@ import (
+ 	"github.com/celzero/firestack/intra/dnsx"
+ 	"github.com/celzero/firestack/intra/ipn"
+ 	"github.com/celzero/firestack/intra/log"
++	"github.com/celzero/firestack/intra/privateca"
+ 	"github.com/celzero/firestack/intra/settings"
+ 	"github.com/celzero/firestack/intra/xdns"
+ 	"github.com/miekg/dns"
+@@ -33,8 +34,9 @@ const usepool = true
+ const echRetryPeriod = 8 * time.Hour
+ 
+ type dot struct {
+-	ctx  context.Context
+-	done context.CancelFunc
++	privateTLS bool
++	ctx        context.Context
++	done       context.CancelFunc
+ 
+ 	id string // id of the transport
+ 
+@@ -63,6 +65,14 @@ var _ dnsx.Transport = (*dot)(nil)
+ 
+ // NewTLSTransport returns a DNS over TLS transport, ready for use.
+ func NewTLSTransport(ctx context.Context, id, rawurl string, addrs []string, px ipn.ProxyProvider) (t *dot, err error) {
++	return newTLSTransport(ctx, id, rawurl, addrs, px, nil)
++}
++
++func NewPrivateTLSTransport(ctx context.Context, id string, cfg *tls.Config, px ipn.ProxyProvider) (*dot, error) {
++	return newTLSTransport(ctx, id, privateca.DoTURL, []string{privateca.IP}, px, cfg)
++}
++
++func newTLSTransport(ctx context.Context, id, rawurl string, addrs []string, px ipn.ProxyProvider, privateTLS *tls.Config) (t *dot, err error) {
+ 	tlscfg := &tls.Config{
+ 		MinVersion:             tls.VersionTLS12,
+ 		SessionTicketsDisabled: false,
+@@ -98,6 +108,7 @@ func NewTLSTransport(ctx context.Context, id, rawurl string, addrs []string, px
+ 	tlscfg.ServerName = hostname
+ 	tlscfg.ClientSessionCache = core.TlsSessionCache()
+ 	t = &dot{
++		privateTLS:    privateTLS != nil,
+ 		ctx:           ctx,
+ 		done:          done,
+ 		id:            id,
+@@ -116,7 +127,11 @@ func NewTLSTransport(ctx context.Context, id, rawurl string, addrs []string, px
+ 	}
+ 	t.status.Store(dnsx.Start)
+ 
+-	core.Go("dot.ech."+id, func() { t.getOrCreateEchConfigIfNeeded() })
++	if privateTLS != nil {
++		tlscfg = privateTLS.Clone()
++	} else {
++		core.Go("dot.ech."+id, func() { t.getOrCreateEchConfigIfNeeded() })
++	}
+ 	// local dialer: protect.MakeNsDialer(id, ctl)
+ 	t.c = dnsclient(tlscfg)
+ 	log.I("dot: (%s) setup: %s; relay? %t; resolved? %t, ech? %t",
+@@ -195,6 +210,9 @@ func (t *dot) tlsdial(p ipn.Proxy) (dc *dns.Conn, who uint64, usingech bool, err
+ 
+ 	var c net.Conn     // dot is always tcp
+ 	addr := t.addrport // t.addr may be ip or hostname
++	if t.privateTLS {
++		addr = net.JoinHostPort(privateca.IP, "853")
++	}
+ 
+ 	// Try ECH first if available
+ 	if echcfg := t.getOrCreateEchConfigIfNeeded(); echcfg != nil {
+@@ -206,7 +224,26 @@ func (t *dot) tlsdial(p ipn.Proxy) (dc *dns.Conn, who uint64, usingech bool, err
+ 
+ 	if core.IsNil(c) { // no ech or ech failed
+ 		cfg := t.c.TLSConfig
+-		c, err = dialers.DialWithTls(p.Dialer(), cfg, "tcp", addr)
++		if t.privateTLS {
++			c, err = p.Dialer().Dial("tcp", addr)
++			if err == nil && c != nil {
++				tc := tls.Client(c, cfg.Clone())
++				_ = tc.SetDeadline(time.Now().Add(dottimeout))
++				err = tc.HandshakeContext(t.ctx)
++				if err != nil {
++					_ = tc.Close()
++					c = nil
++				} else {
++					c = tc
++				}
++			}
++			if err != nil && c != nil {
++				_ = c.Close()
++				c = nil
++			}
++		} else {
++			c, err = dialers.DialWithTls(p.Dialer(), cfg, "tcp", addr)
++		}
+ 		usingech = false
+ 	}
+ 	if core.IsNotNil(c) {
+@@ -306,7 +343,10 @@ func (t *dot) sendRequest(pid string, q *dns.Msg) (ans *dns.Msg, rpid string, ec
+ 	raddr := remoteAddrIfAny(conn)
+ 	if err != nil {
+ 		clos(conn)
+-		ok := dialers.Disconfirm2(t.host, raddr)
++		ok := false
++		if !t.privateTLS {
++			ok = dialers.Disconfirm2(t.host, raddr)
++		}
+ 		log.V("dot: sendRequest: (%s) sz: %d, pad: %d, err: %v; disconfirm? %t %s => %s",
+ 			t.id, xdns.Size(q), xdns.EDNS0PadLen(q), err, ok, t.host, raddr)
+ 		qerr = dnsx.NewSendFailedQueryError(err)
+@@ -315,14 +355,20 @@ func (t *dot) sendRequest(pid string, q *dns.Msg) (ans *dns.Msg, rpid string, ec
+ 		qerr = dnsx.NewBadResponseQueryError(errNoAns)
+ 	} else {
+ 		t.toPool(who, conn) // or close
+-		dialers.Confirm2(t.host, raddr)
++		if !t.privateTLS {
++			dialers.Confirm2(t.host, raddr)
++		}
+ 	}
+ 	return
+ }
+ 
+ func (t *dot) chooseProxy(fid string, pids ...string) string {
+ 	// TODO: DoT could use DTLS which is udp?
+-	return dnsx.ChooseHealthyProxyHostPort(fid+" dot."+t.id, dnsx.NetTypeTCP, t.addrport, t.port, pids, t.proxies)
++	host := t.addrport
++	if t.privateTLS {
++		host = privateca.IP
++	}
++	return dnsx.ChooseHealthyProxyHostPort(fid+" dot."+t.id, dnsx.NetTypeTCP, host, t.port, pids, t.proxies)
+ }
+ 
+ func (t *dot) Query(network string, q *dns.Msg, smm *x.DNSSummary) (ans *dns.Msg, err error) {
+@@ -418,6 +464,9 @@ func (t *dot) OriginalAddr() string {
+ }
+ 
+ func (t *dot) IPPorts() (ipps []netip.AddrPort) {
++	if t.privateTLS {
++		return []netip.AddrPort{netip.MustParseAddrPort(privateca.IP + ":853")}
++	}
+ 	for _, ip := range dialers.For(t.addrport) {
+ 		ipps = append(ipps, netip.AddrPortFrom(ip, t.port))
+ 	}
+@@ -475,6 +524,9 @@ func url2addrport(url string) (addrport string, port uint16) {
+ }
+ 
+ func (t *dot) getOrCreateEchConfigIfNeeded() *tls.Config {
++	if t.privateTLS {
++		return nil
++	}
+ 	echcfg := t.echconfig.Load()
+ 	if echcfg != nil {
+ 		return echcfg
+@@ -506,3 +558,6 @@ func (t *dot) getOrCreateEchConfigIfNeeded() *tls.Config {
+ 	logwif(!ok)("dot: %s fetch ech... ok? %t", t.id, ok)
+ 	return echcfg
+ }
++
++// PrivateCA identifies an explicitly scoped transport for resolver policy.
++func (t *dot) PrivateCA() bool { return t.privateTLS }
+diff --git a/intra/dns53/privateca_test.go b/intra/dns53/privateca_test.go
+new file mode 100644
+index 0000000..3fae1da
+--- /dev/null
++++ b/intra/dns53/privateca_test.go
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: MPL-2.0
++package dns53
++
++import (
++	"context"
++	"github.com/celzero/firestack/intra/privateca"
++	"testing"
++)
++
++func TestPrivateTransportConfiguration(t *testing.T) {
++	cfg, err := privateca.Config("")
++	if err != nil {
++		t.Fatal(err)
++	}
++	tr, err := NewPrivateTLSTransport(context.Background(), "test-private", cfg, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tr.Stop()
++	c := tr.c.TLSConfig
++	if !tr.PrivateCA() || c.InsecureSkipVerify || c.ServerName != privateca.Host || c.RootCAs == nil ||
++		tr.getOrCreateEchConfigIfNeeded() != nil {
++		t.Fatal("private TLS configuration lost")
++	}
++	if got := tr.IPPorts(); len(got) != 1 || got[0].String() != privateca.IP+":853" {
++		t.Fatalf("unexpected bootstrap %v", got)
++	}
++}
+diff --git a/intra/dnsx/transport.go b/intra/dnsx/transport.go
+index 9ede6e7..b4dfa38 100644
+--- a/intra/dnsx/transport.go
++++ b/intra/dnsx/transport.go
+@@ -742,6 +742,10 @@ runagain:
+ 
+ 	id, sid, pids, spids, diag, presetIPs := r.preferencesFrom(smm.FID, qname, uint16(qtyp), pref, chosenids...)
+ 
++	// Do not send a second copy of queries routed to the private preferred resolver.
++	if r.privateCAPreferred() && (id == Preferred || id == CT+Preferred || id == Alg || id == CT+Alg) {
++		sid = ""
++	}
+ 	t := r.determineTransport(id)         // id may be empty if pref is nil
+ 	t2 := r.determineTransport(sid)       // sid may be empty
+ 	hasT1 := t != nil && !core.IsNil(t)   // primary transport
+@@ -1033,6 +1037,9 @@ func (r *resolver) determineTransport(id string) Transport {
+ 	// id1 may be CT+Default which doesn't exist and so tf (Default) must be used
+ 	isanydefault := isAnyDefault(id0, id1)
+ 	mayusedefault := canUseDefaultDNS(id0)
++	if r.privateCAPreferred() && (id0 == Preferred || id0 == CT+Preferred || id == Alg || id0 == BlockFree || id0 == CT+BlockFree) {
++		mayusedefault = false
++	}
+ 	if t0 != nil && (t1 == nil || !mayusedefault || activeTransport(t0)) {
+ 		return t0
+ 	} else if t1 != nil && (!mayusedefault || activeTransport(t1)) {
+@@ -1561,7 +1568,21 @@ func (r *resolver) preferencesFrom(fid, qname string, qtyp uint16, s *x.DNSOpts,
+ 	return
+ }
+ 
++// privateCAPreferred inspects the underlying (not cached) preferred transport.
++func (r *resolver) privateCAPreferred() bool {
++	r.RLock()
++	preferred := r.transports[Preferred]
++	r.RUnlock()
++	p, ok := preferred.(interface{ PrivateCA() bool })
++	return ok && p.PrivateCA()
++}
++
+ func (r *resolver) requiresGoosOrLocal(qname string) (id string) {
++	// home.arpa must use the private resolver, not the OS DNS override.
++	if r.privateCAPreferred() && (strings.EqualFold(strings.TrimSuffix(qname, "."), "home.arpa") ||
++		strings.HasSuffix(strings.ToLower(strings.TrimSuffix(qname, ".")), ".home.arpa")) {
++		return ""
++	}
+ 	if strings.HasSuffix(qname, ".local") || xdns.IsMDNSQuery(qname) {
+ 		id = Local
+ 	} else if !settings.SystemDNSForUndelegatedDomains.Load() {
+diff --git a/intra/doh/doh.go b/intra/doh/doh.go
+index 93168ff..13990b6 100644
+--- a/intra/doh/doh.go
++++ b/intra/doh/doh.go
+@@ -49,6 +49,7 @@ import (
+ 	"github.com/celzero/firestack/intra/dnsx"
+ 	"github.com/celzero/firestack/intra/ipn"
+ 	"github.com/celzero/firestack/intra/log"
++	"github.com/celzero/firestack/intra/privateca"
+ 	"github.com/celzero/firestack/intra/protect"
+ 	"github.com/celzero/firestack/intra/protect/ipmap"
+ 	"github.com/celzero/firestack/intra/settings"
+@@ -88,7 +89,8 @@ type odohtransport struct {
+ 
+ // TODO: Keep a context here so that queries can be canceled.
+ type transport struct {
+-	*odohtransport // stackoverflow.com/a/28505394
++	privateTLS     *tls.Config // private profile only; never shared with ordinary endpoints
++	*odohtransport             // stackoverflow.com/a/28505394
+ 
+ 	ctx  context.Context
+ 	done context.CancelFunc
+@@ -140,13 +142,13 @@ var _ dnsx.Transport = (*transport)(nil)
+ // internal queries, never nil.
+ func NewTransport(ctx context.Context, id, rawurl, ipurl string, addrs []string, px ipn.ProxyProvider, m ipmap.IPMapper) (*transport, error) {
+ 	noodoh := ""
+-	return newTransport(ctx, dnsx.DOH, id, rawurl, ipurl, noodoh, addrs, px, m)
++	return newTransport(ctx, dnsx.DOH, id, rawurl, ipurl, noodoh, addrs, px, m, nil)
+ }
+ 
+ func NewTransport2(ctx context.Context, id, rawurl string, addrs []string, px ipn.ProxyProvider, m ipmap.IPMapper) (*transport, error) {
+ 	noipurl := ""
+ 	noodoh := ""
+-	return newTransport(ctx, dnsx.DOH, id, rawurl, noipurl, noodoh, addrs, px, m)
++	return newTransport(ctx, dnsx.DOH, id, rawurl, noipurl, noodoh, addrs, px, m, nil)
+ }
+ 
+ // NewTransport returns a POST-only Oblivious DoH transport.
+@@ -159,10 +161,15 @@ func NewTransport2(ctx context.Context, id, rawurl string, addrs []string, px ip
+ // internal queries, never nil.
+ func NewOdohTransport(ctx context.Context, id, endpoint, target string, addrs []string, px ipn.ProxyProvider, m ipmap.IPMapper) (*transport, error) {
+ 	noipurl := ""
+-	return newTransport(ctx, dnsx.ODOH, id, endpoint, noipurl, target, addrs, px, m)
++	return newTransport(ctx, dnsx.ODOH, id, endpoint, noipurl, target, addrs, px, m, nil)
+ }
+ 
+-func newTransport(ctx context.Context, typ, id, rawurl, ipurl, otargeturl string, addrs []string, px ipn.ProxyProvider, m ipmap.IPMapper) (*transport, error) {
++// NewPrivateTransport uses an endpoint-scoped TLS configuration and fixed bootstrap.
++func NewPrivateTransport(ctx context.Context, id string, cfg *tls.Config, px ipn.ProxyProvider, m ipmap.IPMapper) (*transport, error) {
++	return newTransport(ctx, dnsx.DOH, id, privateca.DoHURL, "", "", []string{privateca.IP}, px, m, cfg)
++}
++
++func newTransport(ctx context.Context, typ, id, rawurl, ipurl, otargeturl string, addrs []string, px ipn.ProxyProvider, m ipmap.IPMapper, privateTLS *tls.Config) (*transport, error) {
+ 	isodoh := typ == dnsx.ODOH
+ 
+ 	var renewed, getrelayretried bool
+@@ -186,16 +193,17 @@ func newTransport(ctx context.Context, typ, id, rawurl, ipurl, otargeturl string
+ 	ctx, done := context.WithCancel(ctx)
+ 
+ 	t := &transport{
+-		ctx:       ctx,
+-		done:      done,
+-		id:        id,
+-		typ:       typ,
+-		proxies:   px,       // may be nil
+-		relay:     relay,    // may be empty
+-		relayref:  relayref, // may be nil
+-		mapper:    m,        // never nil
+-		pxclients: make(map[string]*proxytransport),
+-		est:       core.NewP50Estimator(ctx),
++		privateTLS: privateTLS,
++		ctx:        ctx,
++		done:       done,
++		id:         id,
++		typ:        typ,
++		proxies:    px,       // may be nil
++		relay:      relay,    // may be empty
++		relayref:   relayref, // may be nil
++		mapper:     m,        // never nil
++		pxclients:  make(map[string]*proxytransport),
++		est:        core.NewP50Estimator(ctx),
+ 	}
+ 	t.status.Store(dnsx.Start) // 0
+ 	if !isodoh {
+@@ -296,6 +304,11 @@ func newTransport(ctx context.Context, typ, id, rawurl, ipurl, otargeturl string
+ 		ClientSessionCache:     core.TlsSessionCache(),
+ 	}
+ 
++	if privateTLS != nil {
++		t.tlsconfig = privateTLS.Clone()
++		return t, nil
++	}
++
+ 	// attempt to fetch ECH config, if any, in the background: the lookup
+ 	// (dialers.ECH) may take up to its timeout, which must not block
+ 	// transport construction (and hence Plus init). If it hasn't completed
+@@ -515,6 +528,9 @@ func (t *transport) purgeProxyClients() {
+ }
+ 
+ func (t *transport) getOrCreateEchConfigIfNeeded() *tls.Config {
++	if t.privateTLS != nil {
++		return nil
++	}
+ 	if avoidEchForFixedRelays && len(t.relay) > 0 && ipn.Remote(t.relay) {
+ 		return nil
+ 	}
+@@ -571,6 +587,11 @@ func (t *transport) httpClientsFor(pid string) (c3, c *http.Client, p ipn.Proxy,
+ 	defer core.Gx("doh.purgepx", t.purgeProxyClients)
+ 
+ 	pdial := p.Dialer().Dial
++	if t.privateTLS != nil {
++		pdial = func(network, _ string) (net.Conn, error) {
++			return p.Dialer().Dial(network, net.JoinHostPort(privateca.IP, "443"))
++		}
++	}
+ 	if c != nil { // use existing clients
+ 		if c3 == nil {
+ 			if echcfg := t.getOrCreateEchConfigIfNeeded(); echcfg != nil {
+@@ -585,6 +606,9 @@ func (t *transport) httpClientsFor(pid string) (c3, c *http.Client, p ipn.Proxy,
+ 	var client http.Client
+ 	var client3 *http.Client
+ 	client.Transport = h2(p.ID(), pdial, t.tlsconfig)
++	if t.privateTLS != nil {
++		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
++	}
+ 	if echcfg := t.echconfig.Load(); echcfg != nil {
+ 		client3 = new(http.Client)
+ 		client3.Transport = h2(p.ID(), pdial, echcfg)
+@@ -795,7 +819,7 @@ func (t *transport) do(pid string, req *http.Request) (ans []byte, rpid, blockli
+ 		// server addr would be of relay / proxy (ex: 127.0.0.1:9050) if used
+ 		usedrelay := len(t.relay) > 0
+ 		usedproxy := !dnsx.IsLocalProxy(pid) // pid == dnsx.NetNoProxy => ipn.Block
+-		hasserveraddr := server != nil && !usedrelay && !usedproxy && !usedip
++		hasserveraddr := t.privateTLS == nil && server != nil && !usedrelay && !usedproxy && !usedip
+ 
+ 		if !usedip {
+ 			if hostname != t.hostname {
+@@ -890,7 +914,7 @@ func (t *transport) do(pid string, req *http.Request) (ans []byte, rpid, blockli
+ 		} else {
+ 			qerr = dnsx.NewTransportQueryError(fmt.Errorf("http-status: %d", sc))
+ 		}
+-		if !t.preferGET { // flip on 404 or 405; then remain on GET
++		if t.privateTLS == nil && !t.preferGET { // flip on 404 or 405; then remain on GET
+ 			t.preferGET = sc == http.StatusMethodNotAllowed || sc == http.StatusNotFound
+ 		}
+ 		return
+@@ -971,6 +995,9 @@ func (t *transport) Type() string {
+ 
+ func (t *transport) chooseProxy(fid string, pids ...string) string {
+ 	host, port := t.hostport() // TODO: doh3 is udp?
++	if t.privateTLS != nil {
++		host = privateca.IP
++	}
+ 	return dnsx.ChooseHealthyProxyHostPort(fid+" doh."+t.id, dnsx.NetTypeTCP, host, port, pids, t.proxies)
+ }
+ 
+@@ -1098,6 +1125,9 @@ func (t *transport) Relaying() bool {
+ }
+ 
+ func (t *transport) IPPorts() (ipps []netip.AddrPort) {
++	if t.privateTLS != nil {
++		return []netip.AddrPort{netip.MustParseAddrPort(privateca.IP + ":443")}
++	}
+ 	addr, port := t.hostport()
+ 	for _, ip := range dialers.For(addr) {
+ 		ipps = append(ipps, netip.AddrPortFrom(ip, port))
+@@ -1122,6 +1152,15 @@ func (t *transport) Status() int32 {
+ }
+ 
+ func (t *transport) Stop() error {
++	if t.privateTLS != nil {
++		t.pxcmu.Lock()
++		for _, pt := range t.pxclients {
++			if pt != nil && pt.c != nil {
++				pt.c.CloseIdleConnections()
++			}
++		}
++		t.pxcmu.Unlock()
++	}
+ 	t.status.Store(dnsx.DEnd)
+ 	t.done()
+ 	return nil
+@@ -1133,3 +1172,6 @@ func logeif(cond bool) log.LogFn {
+ 	}
+ 	return log.D
+ }
++
++// PrivateCA identifies an explicitly scoped transport for resolver policy.
++func (t *transport) PrivateCA() bool { return t.privateTLS != nil }
+diff --git a/intra/doh/privateca_test.go b/intra/doh/privateca_test.go
+new file mode 100644
+index 0000000..34eed6f
+--- /dev/null
++++ b/intra/doh/privateca_test.go
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: MPL-2.0
++package doh
++
++import (
++	"context"
++	"github.com/celzero/firestack/intra/privateca"
++	"testing"
++)
++
++func TestPrivateTransportConfiguration(t *testing.T) {
++	cfg, err := privateca.Config("")
++	if err != nil {
++		t.Fatal(err)
++	}
++	tr, err := NewPrivateTransport(context.Background(), "test-private", cfg, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tr.Stop()
++	if !tr.PrivateCA() || tr.tlsconfig.InsecureSkipVerify || tr.tlsconfig.ServerName != privateca.Host ||
++		tr.tlsconfig.RootCAs == nil || tr.getOrCreateEchConfigIfNeeded() != nil || tr.url != privateca.DoHURL {
++		t.Fatal("private TLS configuration lost")
++	}
++	if got := tr.IPPorts(); len(got) != 1 || got[0].String() != privateca.IP+":443" {
++		t.Fatalf("unexpected bootstrap %v", got)
++	}
++}
+diff --git a/intra/privateca/config.go b/intra/privateca/config.go
+new file mode 100644
+index 0000000..31ba81f
+--- /dev/null
++++ b/intra/privateca/config.go
+@@ -0,0 +1,46 @@
++// Copyright (c) 2026 RethinkDNS and its authors.
++// SPDX-License-Identifier: MPL-2.0
++package privateca
++
++import (
++	"crypto/tls"
++	"crypto/x509"
++	"encoding/base64"
++	"errors"
++	"time"
++)
++
++const Host = "tecnecio.home.arpa"
++const IP = "192.168.88.3"
++const DoHURL = "https://" + Host + "/dns-query"
++const DoTURL = "tls://" + Host
++
++// Config accepts exactly one explicitly imported DER CA, not a leaf, a key,
++// or a global trust store. An empty value deliberately produces empty roots:
++// a missing CA cannot authenticate any server.
++func Config(der64 string) (*tls.Config, error) {
++	roots := x509.NewCertPool()
++	if der64 != "" {
++		if len(der64) > 90000 {
++			return nil, errors.New("private CA too large")
++		}
++		der, err := base64.StdEncoding.Strict().DecodeString(der64)
++		if err != nil {
++			return nil, err
++		}
++		cert, err := x509.ParseCertificate(der)
++		if err != nil {
++			return nil, err
++		}
++		if !cert.BasicConstraintsValid || !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
++			return nil, errors.New("not a certificate-signing CA")
++		}
++		now := time.Now()
++		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
++			return nil, errors.New("CA not currently valid")
++		}
++		roots.AddCert(cert)
++	}
++	return &tls.Config{RootCAs: roots, ServerName: Host, MinVersion: tls.VersionTLS12,
++		SessionTicketsDisabled: true}, nil
++}
+diff --git a/intra/privateca/config_test.go b/intra/privateca/config_test.go
+new file mode 100644
+index 0000000..3e9aaf9
+--- /dev/null
++++ b/intra/privateca/config_test.go
+@@ -0,0 +1,168 @@
++// SPDX-License-Identifier: MPL-2.0
++package privateca
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/base64"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++)
++
++type issuer struct {
++	cert *x509.Certificate
++	key  *ecdsa.PrivateKey
++	der  []byte
++}
++
++func issue(t *testing.T, parent *issuer, serial int64, ca bool, host string, expired bool) issuer {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	now := time.Now()
++	c := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: host},
++		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), BasicConstraintsValid: true, IsCA: ca,
++		KeyUsage: x509.KeyUsageDigitalSignature}
++	if ca {
++		c.KeyUsage |= x509.KeyUsageCertSign
++	} else {
++		c.DNSNames = []string{host}
++		c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
++	}
++	if expired {
++		c.NotAfter = now.Add(-time.Minute)
++	}
++	signer := key
++	p := c
++	if parent != nil {
++		signer = parent.key
++		p = parent.cert
++	}
++	der, err := x509.CreateCertificate(rand.Reader, c, p, &key.PublicKey, signer)
++	if err != nil {
++		t.Fatal(err)
++	}
++	parsed, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return issuer{parsed, key, der}
++}
++
++func TestTLSChainAndHostname(t *testing.T) {
++	root := issue(t, nil, 1, true, "root", false)
++	unrelated := issue(t, nil, 2, true, "unrelated", false)
++	intermediate := issue(t, &root, 3, true, "intermediate", false)
++	for _, tc := range []struct {
++		name, host                         string
++		trust                              *issuer
++		expired, omitIntermediate, success bool
++	}{
++		{"valid", Host, &root, false, false, true},
++		{"wrong hostname", "wrong.home.arpa", &root, false, false, false},
++		{"unknown CA", Host, &unrelated, false, false, false},
++		{"missing CA", Host, nil, false, false, false},
++		{"missing intermediate", Host, &root, false, true, false},
++		{"expired leaf", Host, &root, true, false, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			leaf := issue(t, &intermediate, 4, false, tc.host, tc.expired)
++			chain := [][]byte{leaf.der}
++			if !tc.omitIntermediate {
++				chain = append(chain, intermediate.der)
++			}
++			server := &tls.Config{Certificates: []tls.Certificate{{Certificate: chain, PrivateKey: leaf.key}}, MinVersion: tls.VersionTLS12}
++			encoded := ""
++			if tc.trust != nil {
++				encoded = base64.StdEncoding.EncodeToString(tc.trust.der)
++			}
++			cfg, err := Config(encoded)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if cfg.InsecureSkipVerify || cfg.ServerName != Host || cfg.RootCAs == nil {
++				t.Fatal("unsafe TLS config")
++			}
++			// DoT framing over a real TLS connection; no system DNS needed.
++			ln, err := tls.Listen("tcp", "127.0.0.1:0", server)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer ln.Close()
++			done := make(chan struct{})
++			go func() {
++				defer close(done)
++				c, e := ln.Accept()
++				if e != nil {
++					return
++				}
++				defer c.Close()
++				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
++				b := make([]byte, 4)
++				if _, e = io.ReadFull(c, b); e == nil {
++					_, _ = c.Write(b)
++				}
++			}()
++			c, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", ln.Addr().String(), cfg.Clone())
++			if (err == nil) != tc.success {
++				t.Errorf("DoT success=%v: %v", err == nil, err)
++			}
++			if c != nil {
++				_ = c.SetDeadline(time.Now().Add(3 * time.Second))
++				_, _ = c.Write([]byte{0, 2, 1, 2})
++				b := make([]byte, 4)
++				if _, e := io.ReadFull(c, b); e != nil {
++					t.Error(e)
++				}
++				c.Close()
++			}
++			<-done
++			// DoH uses the same config in net/http and preserves the expected SNI.
++			h := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if r.URL.Path != "/dns-query" || r.TLS.ServerName != Host {
++					t.Error("wrong endpoint or SNI")
++				}
++				w.Header().Set("Content-Type", "application/dns-message")
++				_, _ = w.Write([]byte{0, 1})
++			}))
++			h.TLS = server.Clone()
++			h.StartTLS()
++			defer h.Close()
++			tr := &http.Transport{TLSClientConfig: cfg.Clone()}
++			defer tr.CloseIdleConnections()
++			client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
++			res, err := client.Post(h.URL+"/dns-query", "application/dns-message", nil)
++			if (err == nil) != tc.success {
++				t.Errorf("DoH success=%v: %v", err == nil, err)
++			}
++			if res != nil {
++				res.Body.Close()
++			}
++		})
++	}
++}
++
++func TestRejectNonCA(t *testing.T) {
++	root := issue(t, nil, 1, true, "root", false)
++	leaf := issue(t, &root, 2, false, Host, false)
++	expired := issue(t, nil, 3, true, "expired", true)
++	for _, der := range [][]byte{leaf.der, expired.der, []byte("bad data")} {
++		if _, err := Config(base64.StdEncoding.EncodeToString(der)); err == nil {
++			t.Fatal("accepted invalid CA")
++		}
++	}
++	if _, err := Config("not base64!"); err == nil {
++		t.Fatal("accepted invalid base64")
++	}
++}

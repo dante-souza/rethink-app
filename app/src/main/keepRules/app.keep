@@ -68,3 +68,8 @@
 -keepattributes *Annotation*
 -keep class com.google.gson.** { *; }
 -keep class com.celzero.bravedns.data.FileTag { *; }
+
+# Optional patched Firestack binding, accessed reflectively to retain stock builds.
+-keepclassmembers class com.celzero.firestack.intra.Intra {
+    public static void addTlalliTransport(...);
+}

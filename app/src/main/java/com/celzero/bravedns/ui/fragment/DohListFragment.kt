@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import com.celzero.bravedns.net.go.TlalliPrivateCa
 import com.celzero.bravedns.R
 import com.celzero.bravedns.data.AppConfig
 import com.celzero.bravedns.ui.compose.RethinkTheme
@@ -54,7 +55,7 @@ class DohListFragment : Fragment() {
             val presenter = remember(owner) { DnsEndpointPresenter(requireContext(), owner, appConfig) }
             // Ordinary dialogs are transient; recreation dismisses them as in the baseline.
             var adding by remember { mutableStateOf(false) }
-            DnsEndpointScreen(viewModel.dohEndpointList, presenter::doh, R.string.doh_empty_state_title, R.string.doh_empty_state_desc, { adding = true })
+            DnsEndpointScreen(viewModel.dohEndpointList, presenter::doh, R.string.doh_empty_state_title, R.string.doh_empty_state_desc, { adding = true }, header = { TlalliCaHeader { insertDoHEndpoint("TLALLI DoH", TlalliPrivateCa.DOH, TlalliPrivateCa.BOOTSTRAP, true) } })
             if (adding) DnsServerEditor(DnsServerKind.DOH, { getString(R.string.cd_custom_doh_url_name, appConfig.getDohCount().plus(1).toString()) },
                 onApply = { name, url, ip, _, secure ->
                         if (checkUrl(url)) { insertDoHEndpoint(name, url, ip, secure); adding = false; null }
