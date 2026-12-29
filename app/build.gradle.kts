@@ -132,9 +132,18 @@ var tvReleaseSigningConfig: SigningConfig? = null
 // Optional minor API version for the pinned TLALLI diagnostic build.
 val tlalliCompileMinor = providers.gradleProperty("tlalliCompileMinor").orNull?.toInt()
 if (tlalliCompileMinor != null) {
+    val requestedTasks = gradle.startParameter.taskNames
+    // Gradle 9.6 also exposes task-specific --tests arguments in taskNames.
+    // Permit exactly the dedicated debug security request; no extra task or arbitrary filter.
+    val tlalliSecurityRequest = listOf(
+        ":app:testFdroidFullDebugUnitTest",
+        "--tests",
+        "com.celzero.bravedns.net.go.TlalliPrivateCaTest"
+    )
+    val tlalliDebugTasks = setOf(":app:testFdroidFullDebugUnitTest", ":app:assembleFdroidFullDebug")
     require(tlalliCompileMinor == 2 && project.hasProperty("firestackLocalAar") &&
-        gradle.startParameter.taskNames.isNotEmpty() &&
-        gradle.startParameter.taskNames.all { it.contains("Debug", ignoreCase = true) }) {
+        (requestedTasks == tlalliSecurityRequest ||
+            (requestedTasks.isNotEmpty() && requestedTasks.all { it in tlalliDebugTasks }))) {
         "tlalliCompileMinor=2 is restricted to patched debug builds"
     }
 }
